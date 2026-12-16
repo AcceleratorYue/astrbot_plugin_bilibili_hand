@@ -9,6 +9,11 @@
 - 统一“用户/上游插件”等泛化表述；
 - 补充上游依赖与文档入口。
 
+## 0.4.1 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：挂载 `@requires_services` 组件消费 `acceleratoryue/astrbot_plugin_bilibili_eyes:bilibili-video`，优先异步经官方服务获取最近观看记录（旧宿主与未提供服务时自动回退原 `get_registered_star`）；
+- `_conf_schema.json` 为 `comment_provider_id` 增加 `select_provider` 模型选择器。
+
 ## 0.4.0 (2026-10-24)
 
 投币改为指令 + 预制文案/提示词可自定义 + 代码清理。

@@ -31,6 +31,39 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
+
+try:
+    from .service_compat import (
+        ServiceRequirement,
+        attach_component,
+        probe_service,
+        require_service,
+        requires_services,
+    )
+except ImportError:  # pragma: no cover
+    from service_compat import (  # type: ignore[no-redef]
+        ServiceRequirement,
+        attach_component,
+        probe_service,
+        require_service,
+        requires_services,
+    )
+
+EYE_PLUGIN_ID = "acceleratoryue/astrbot_plugin_bilibili_eyes"
+EYE_SERVICE_ID = "bilibili-video"
+
+
+@requires_services([ServiceRequirement("eye", EYE_PLUGIN_ID, EYE_SERVICE_ID)])
+class _EyeVideoBridge:
+    def __init__(self) -> None:
+        self.eye: Any = None
+        self.ready = False
+
+    async def on_services_ready(self) -> None:
+        self.ready = True
+
+    async def on_services_lost(self) -> None:
+        self.ready = False
 from astrbot.core.message.message_event_result import MessageChain
 
 import hand_client as hc
@@ -39,7 +72,7 @@ import hand_comment as hcomment
 PLUGIN_NAME = "astrbot_plugin_bilibili_hand"
 EYE_PLUGIN_NAME = "astrbot_plugin_bilibili_eyes"
 LOG = "[B站之手]"
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.4.1"
 
 
 DEFAULT_OPTIONS: dict[str, Any] = {
@@ -141,20 +174,26 @@ class BilibiliHandPlugin(Star):
         self._pending_comments: dict[str, dict] = {}
         self._comment_usage: dict[str, tuple[str, int]] = {}
         self._last_comment_at: dict[str, float] = {}
+        self._eye_bridge = _EyeVideoBridge()
         logger.info(f"{LOG} 插件 v{PLUGIN_VERSION} 已加载")
 
     async def initialize(self) -> None:
+        attach_component(self.context, self._eye_bridge)
         meta = self._eye_meta()
-        if meta is None:
+        service_ready = probe_service(self.context, EYE_PLUGIN_ID, EYE_SERVICE_ID)
+        if meta is None and not service_ready:
             logger.warning(
                 f"{LOG} 未找到上游插件 {EYE_PLUGIN_NAME}；"
                 "B站之手会保持待命，安装并启用 B站之眼后再重载"
             )
-        else:
+        elif meta is not None:
+            mode = "官方服务契约" if service_ready else "直接引用"
             logger.info(
-                f"{LOG} 上游已连接：{meta.display_name or meta.name} "
+                f"{LOG} 上游已连接（{mode}）：{meta.display_name or meta.name} "
                 f"v{meta.version or '?'}"
             )
+        else:
+            logger.info(f"{LOG} 上游已连接（官方服务契约 {EYE_PLUGIN_ID}:{EYE_SERVICE_ID}）")
         if not self._bool_opt("auto_like"):
             try:
                 self.context.unregister_llm_tool("bilibili_hand_like")
@@ -230,6 +269,30 @@ class BilibiliHandPlugin(Star):
             return None
         return target if isinstance(target, dict) else None
 
+    async def _eye_available_async(self) -> bool:
+        bridge = getattr(self, "_eye_bridge", None)
+        if bridge is not None and bridge.ready and getattr(bridge, "eye", None) is not None:
+            return True
+        if probe_service(getattr(self, "context", None), EYE_PLUGIN_ID, EYE_SERVICE_ID):
+            return True
+        return self._eye() is not None
+
+    async def get_last_video_async(self, umo: str) -> dict | None:
+        """优先通过 AstrBot 官方插件服务读取 B站之眼最近观看记录；旧宿主回退直读。"""
+        ctx = getattr(self, "context", None)
+        bridge = getattr(self, "_eye_bridge", None)
+        handle = getattr(bridge, "eye", None) if (bridge is not None and bridge.ready) else None
+        if handle is None:
+            handle = await require_service(ctx, EYE_PLUGIN_ID, EYE_SERVICE_ID, timeout=0)
+        if handle is not None:
+            try:
+                target = await handle.get_last_video(str(umo))
+                if isinstance(target, dict) or target is None:
+                    return target
+            except Exception as exc:
+                logger.debug(f"{LOG} 官方服务读取 B站之眼失败，回退直读：{exc}")
+        return self.get_last_video(umo)
+
     def _data_dir(self) -> Path:
         try:
             from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
@@ -295,9 +358,9 @@ class BilibiliHandPlugin(Star):
 
     @filter.on_llm_request(priority=880)
     async def on_llm_request(self, event: AstrMessageEvent, req):
-        self._append_action_hint(event, req)
+        await self._append_action_hint(event, req)
 
-    def _append_action_hint(self, event: AstrMessageEvent, req) -> None:
+    async def _append_action_hint(self, event: AstrMessageEvent, req) -> None:
         """看完视频时，给主模型一个“可以自主决定点赞”的提示。
 
         工具本身早就在工具集里，但模型不一定会主动想到调用；这里只提示
@@ -311,7 +374,7 @@ class BilibiliHandPlugin(Star):
         prompt = str(getattr(req, "prompt", "") or "")
         if "<video_observation>" not in prompt or "用户现在可能在追问" in prompt:
             return
-        target = self.get_last_video(event.unified_msg_origin)
+        target = await self.get_last_video_async(event.unified_msg_origin)
         if not target:
             return
         hint = (
@@ -524,8 +587,8 @@ class BilibiliHandPlugin(Star):
         )
         self._comment_usage[key] = (time.strftime("%Y-%m-%d"), used + 1)
 
-    def _comment_target_same(self, umo: str, target: dict) -> bool:
-        current = self.get_last_video(umo)
+    async def _comment_target_same(self, umo: str, target: dict) -> bool:
+        current = await self.get_last_video_async(umo)
         if not current:
             return False
         return (
@@ -560,7 +623,7 @@ class BilibiliHandPlugin(Star):
         if not self._authorized(event):
             await self._deny(event)
             return
-        if self._eye() is None:
+        if not await self._eye_available_async():
             await self._reply_now(
                 event, "没有找到 B站之眼插件，请先安装并启用它，再重载本插件。"
             )
@@ -569,7 +632,7 @@ class BilibiliHandPlugin(Star):
         if umo in self._active:
             await self._prefab(event, f"手上还在处理{self._active[umo]}，稍等。")
             return
-        target = self.get_last_video(umo)
+        target = await self.get_last_video_async(umo)
         if not target:
             await self._reply_now(event, self._msg("no_target"))
             return
@@ -610,7 +673,7 @@ class BilibiliHandPlugin(Star):
             event, self._msg("comment_preview", text=text, ttl=ttl)
         )
 
-    def _take_pending_comment(self, event: AstrMessageEvent) -> dict | None:
+    async def _take_pending_comment(self, event: AstrMessageEvent) -> dict | None:
         umo = event.unified_msg_origin
         pending = self._pending_comments.pop(umo, None)
         if not pending:
@@ -620,7 +683,7 @@ class BilibiliHandPlugin(Star):
         if str(pending.get("sender") or "") != self._sender_id(event):
             return {"reason": "comment_pending_missing"}
         target = pending.get("target") or {}
-        if not self._comment_target_same(umo, target):
+        if not await self._comment_target_same(umo, target):
             return {"reason": "comment_target_changed"}
         blocked = self._comment_limit_reason(event, target)
         if blocked:
@@ -680,7 +743,7 @@ class BilibiliHandPlugin(Star):
             await self._deny(event)
             return
         meta = self._eye_meta()
-        eye_ok = meta is not None and getattr(meta, "activated", False)
+        eye_ok = await self._eye_available_async()
         has_cookie = bool(str(self._opt("sessdata") or "").strip())
         login_text = "未配置 SESSDATA"
         if has_cookie:
@@ -699,7 +762,7 @@ class BilibiliHandPlugin(Star):
                 }.get(exc.reason, "登录验证失败")
             except Exception:
                 login_text = "登录验证失败"
-        target = self.get_last_video(event.unified_msg_origin)
+        target = await self.get_last_video_async(event.unified_msg_origin)
         if target:
             target_text = (
                 f"{target.get('title') or '（无标题）'} "
@@ -727,8 +790,7 @@ class BilibiliHandPlugin(Star):
         if not self._authorized(event):
             await self._deny(event)
             return
-        eye = self._eye()
-        if eye is None:
+        if not await self._eye_available_async():
             await self._reply_now(
                 event, "没有找到 B站之眼插件，请先安装并启用它，再重载本插件。"
             )
@@ -737,7 +799,7 @@ class BilibiliHandPlugin(Star):
         if umo in self._active:
             await self._prefab(event, f"手上还在处理{self._active[umo]}，稍等。")
             return
-        target = self.get_last_video(umo)
+        target = await self.get_last_video_async(umo)
         if not target:
             await self._reply_now(event, self._msg("no_target"))
             return
@@ -782,7 +844,7 @@ class BilibiliHandPlugin(Star):
                 "例如：/手评论 说点鼓励的话，语气轻松点",
             )
             return
-        target = self.get_last_video(event.unified_msg_origin)
+        target = await self.get_last_video_async(event.unified_msg_origin)
         if not target:
             await self._reply_now(event, self._msg("no_target"))
             return
@@ -803,7 +865,7 @@ class BilibiliHandPlugin(Star):
         if not self._authorized(event):
             await self._deny(event)
             return
-        pending = self._take_pending_comment(event)
+        pending = await self._take_pending_comment(event)
         if pending is None:
             await self._reply_now(event, self._msg("comment_no_pending"))
             return
@@ -860,7 +922,7 @@ class BilibiliHandPlugin(Star):
             return
         if not self.COMMENT_INTENT_RE.search(text):
             return
-        if not self.get_last_video(event.unified_msg_origin):
+        if not await self.get_last_video_async(event.unified_msg_origin):
             return
         if event.unified_msg_origin in self._active:
             return
@@ -888,8 +950,7 @@ class BilibiliHandPlugin(Star):
                 )
                 return
             count = int(arg)
-        eye = self._eye()
-        if eye is None:
+        if not await self._eye_available_async():
             await self._reply_now(
                 event, "没有找到 B站之眼插件，请先安装并启用它，再重载本插件。"
             )
@@ -898,7 +959,7 @@ class BilibiliHandPlugin(Star):
         if umo in self._active:
             await self._prefab(event, f"手上还在处理{self._active[umo]}，稍等。")
             return
-        target = self.get_last_video(umo)
+        target = await self.get_last_video_async(umo)
         if not target:
             await self._reply_now(event, self._msg("no_target"))
             return
@@ -956,7 +1017,7 @@ class BilibiliHandPlugin(Star):
             return "当前用户没有操作 B 站账号的权限。"
         if not self._bool_opt("auto_like"):
             return "自主点赞没有开启。"
-        target = self.get_last_video(event.unified_msg_origin)
+        target = await self.get_last_video_async(event.unified_msg_origin)
         if not target:
             return self._reason_text("no_target")
         if not str(self._opt("sessdata") or "").strip():

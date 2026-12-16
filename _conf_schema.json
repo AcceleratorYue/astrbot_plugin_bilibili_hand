@@ -210,7 +210,8 @@
     "description": "评论草稿模型",
     "type": "string",
     "hint": "留空跟随当前会话对话模型；也可填 provider id",
-    "default": ""
+    "default": "",
+    "_special": "select_provider"
   },
   "comment_max_chars": {
     "description": "评论长度上限",
